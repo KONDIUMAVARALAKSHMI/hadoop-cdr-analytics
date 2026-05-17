@@ -1,7 +1,63 @@
 version: "3.8"
 
+# ============================================================
+# CDR Batch Analytics Pipeline
+# Services: data-generator, namenode, datanode,
+#           spark-master, spark-worker, airflow
+# ============================================================
+
+x-airflow-common: &airflow-common
+  image: apache/airflow:2.8.0
+  environment:
+    AIRFLOW__CORE__EXECUTOR: SequentialExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: sqlite:////opt/airflow/airflow.db
+    AIRFLOW__CORE__FERNET_KEY: "46BKJoQYlPPOexq0OhDZnIlNepKFf87WFwLt0nfd7Qg="
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "false"
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__WEBSERVER__EXPOSE_CONFIG: "true"
+    AIRFLOW__WEBSERVER__SECRET_KEY: "cdr_pipeline_secret"
+    AIRFLOW__CORE__DEFAULT_TIMEZONE: "UTC"
+    # Spark home for spark-submit inside airflow container
+    SPARK_HOME: /home/airflow/spark
+  volumes:
+    - ./dags:/opt/airflow/dags
+    - ./jobs:/jobs
+    - shared_data:/data
+    - shared_output:/output
+    - airflow_logs:/opt/airflow/logs
+
 services:
-  # 1. HDFS Namenode
+
+  # ──────────────────────────────────────────────────────────
+  # 1. Data Generator
+  #    Runs generate_records.sh and exits (ephemeral).
+  #    Health: checks the output file exists.
+  # ──────────────────────────────────────────────────────────
+  data-generator:
+    image: python:3.11-slim
+    container_name: data-generator
+    command: >
+      bash -c "
+        echo '[data-generator] Installing deps...' &&
+        pip install --quiet faker &&
+        echo '[data-generator] Running data generation...' &&
+        bash /data_scripts/generate_records.sh &&
+        echo '[data-generator] Complete.' &&
+        tail -f /dev/null
+      "
+    volumes:
+      - ./data:/data_scripts:ro
+      - shared_data:/data
+    healthcheck:
+      test: ["CMD", "test", "-f", "/data/cdr_data.csv"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 120s    # generation takes ~2 min for 2M rows
+
+  # ──────────────────────────────────────────────────────────
+  # 2. HDFS Namenode
+  # ──────────────────────────────────────────────────────────
   namenode:
     image: bde2020/hadoop-namenode:2.0.0-hadoop3.2.1-java8
     container_name: namenode
@@ -21,7 +77,9 @@ services:
       retries: 5
       start_period: 30s
 
-  # 2. HDFS Datanode
+  # ──────────────────────────────────────────────────────────
+  # 3. HDFS Datanode
+  # ──────────────────────────────────────────────────────────
   datanode:
     image: bde2020/hadoop-datanode:2.0.0-hadoop3.2.1-java8
     container_name: datanode
@@ -34,7 +92,10 @@ services:
     volumes:
       - datanode_data:/hadoop/dfs/data
 
-  # 3. Spark Master
+  # ──────────────────────────────────────────────────────────
+  # 4. Spark Master
+  #    Starts after namenode is healthy.
+  # ──────────────────────────────────────────────────────────
   spark-master:
     image: bitnamilegacy/spark:3.5
     container_name: spark-master
@@ -60,7 +121,9 @@ services:
       retries: 5
       start_period: 20s
 
-  # 4. Spark Worker
+  # ──────────────────────────────────────────────────────────
+  # 5. Spark Worker
+  # ──────────────────────────────────────────────────────────
   spark-worker:
     image: bitnamilegacy/spark:3.5
     container_name: spark-worker
@@ -77,8 +140,59 @@ services:
       - shared_data:/data
       - shared_output:/output
 
+  # ──────────────────────────────────────────────────────────
+  # 6. Airflow — init + webserver + scheduler (combined)
+  #    Starts after data-generator is healthy (CDR file ready).
+  #    Installs pyspark + spark-submit client-side.
+  # ──────────────────────────────────────────────────────────
+  airflow:
+    <<: *airflow-common
+    container_name: airflow
+    depends_on:
+      data-generator:
+        condition: service_healthy
+      spark-master:
+        condition: service_healthy
+    ports:
+      - "8080:8080"
+    command: >
+      bash -c "
+        set -e
+        echo '[airflow] Installing PySpark client...'
+        pip install --quiet pyspark==3.5.0
+
+        echo '[airflow] Downloading Spark binaries...'
+        if [ ! -f /home/airflow/spark/bin/spark-submit ]; then
+          mkdir -p /home/airflow/spark
+          python3 -c 'import urllib.request; urllib.request.urlretrieve(\"https://dlcdn.apache.org/spark/spark-3.5.8/spark-3.5.8-bin-hadoop3.tgz\", \"/tmp/spark.tgz\")'
+          tar -xzf /tmp/spark.tgz -C /home/airflow/spark --strip-components=1
+          rm /tmp/spark.tgz
+        fi
+        export PATH=/home/airflow/spark/bin:$$PATH
+
+        echo '[airflow] Initialising DB...'
+        airflow db init
+
+        echo '[airflow] Creating admin user...'
+        airflow users create --username admin --password admin --firstname CDR --lastname Admin --role Admin --email admin@cdr-pipeline.local || true
+
+        echo '[airflow] Starting scheduler...'
+        airflow scheduler &
+
+        sleep 3
+        echo '[airflow] Starting webserver...'
+        exec airflow webserver --port 8080
+      "
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 90s
+
 volumes:
-  namenode_data:
-  datanode_data:
   shared_data:
   shared_output:
+  airflow_logs:
+  namenode_data:
+  datanode_data:
